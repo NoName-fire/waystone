@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import stat
 import subprocess
 import sys
@@ -53,12 +54,23 @@ def load_paths():
         config = read_json(CONFIG.read_bytes(), error)
     except OSError:
         raise Failure(error) from None
+    return config
+
+
+def validate_paths(config):
+    error = "missing or invalid generated paths configuration"
     if not isinstance(config, dict):
         raise Failure(error)
-    for field in ("sops", "age_key_file", "store"):
+    provider = config.get("provider", "sops")
+    if provider not in ("sops", "1password", "delegate"):
+        raise Failure("unknown credential provider")
+    fields = ("sops", "age_key_file", "store") if provider == "sops" else ("executable",)
+    for field in fields:
         value = config.get(field)
         if not isinstance(value, str) or "\0" in value or not Path(value).is_absolute():
             raise Failure(error)
+    if provider != "sops" and os.name == "nt" and Path(config["executable"]).suffix.lower() in (".cmd", ".bat"):
+        raise Failure("configure a native provider executable on Windows")
     return config
 
 
@@ -168,7 +180,104 @@ def validate_entries(document, names):
     return variables
 
 
-def run(args):
+# Use literal field references. Environment substitution could change the
+# configured vault/item at runtime. Use IDs for names with other characters.
+OP_REFERENCE = re.compile(r"op://(?:[A-Za-z0-9_. -]+/){2,3}[A-Za-z0-9_. -]+")
+OP_AUTH = {"OP_ACCOUNT", "OP_CONFIG_DIR", "OP_BIOMETRIC_UNLOCK_ENABLED",
+           "OP_CONNECT_HOST", "OP_CONNECT_TOKEN", "OP_SERVICE_ACCOUNT_TOKEN", "OP_SESSION"}
+
+
+def run_onepassword(paths, args):
+    entries = paths.get("entries")
+    variables = set()
+    if not isinstance(entries, dict):
+        raise Failure("invalid 1Password entry configuration")
+    for name, entry in entries.items():
+        if (not matches(NAME, name) or not isinstance(entry, dict)
+                or entry.keys() != {"env", "reference"}
+                or not matches(ENV_NAME, entry["env"]) or entry["env"].upper().startswith("OP_")
+                or os.path.normcase(entry["env"]) in variables or not matches(OP_REFERENCE, entry["reference"])):
+            raise Failure("invalid 1Password entry configuration")
+        variables.add(os.path.normcase(entry["env"]))
+
+    if args == ["--list"]:
+        print("".join(name + "\n" for name in sorted(entries)), end="")
+        return
+    executable = paths["executable"]
+    if args == ["--check"]:
+        if not Path(executable).is_file() or not os.access(executable, os.X_OK):
+            raise Failure("configured 1Password CLI is unavailable")
+        print("ok")
+        return
+
+    checking = args[0] == "--check"
+    name = args[1] if checking else args[0]
+    if name not in entries:
+        raise Failure("unknown credential; see --list", 2)
+    entry = entries[name]
+    variable = entry["env"]
+    if not checking and variable in os.environ:
+        raise Failure("target environment variable already exists", 2)
+    # op scans inherited variables too. Supply a single reference, allow
+    # authentication only for op itself, and retain ordinary application env.
+    environment = {key: value for key, value in os.environ.items()
+                   if os.path.normcase(key) not in variables and "op://" not in value.lower()
+                   and (not key.startswith("OP_") or key in OP_AUTH or key.startswith("OP_SESSION_"))}
+    environment[variable] = entry["reference"]
+    child_script = Path(__file__).resolve().with_name("op_child.py")
+    command = [executable, "run", "--", sys.executable, "-I", str(child_script), variable]
+    if checking:
+        try:
+            subprocess.run(command, env=environment, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, check=True)
+        except (OSError, subprocess.CalledProcessError):
+            raise Failure("cannot resolve the selected 1Password entry") from None
+        print("ok")
+        return
+    # op writes both its own private diagnostics and the application's masked
+    # stderr to fd 2. The helper brackets the application stream with a nonce.
+    # A UTF-8 field value cannot match these isolated continuation bytes.
+    marker = b"\0" + bytes(0x80 | (n & 0x3f) for n in secrets.token_bytes(32)) + b"\xff"
+    command.extend([marker.hex(), *args[2:]])
+    try:
+        with subprocess.Popen(command, env=environment, stderr=subprocess.PIPE) as process:
+            started = forward_command_stderr(process.stderr, marker)
+            status = process.wait()
+    except OSError:
+        raise Failure("cannot execute the configured 1Password CLI") from None
+    if not started:
+        raise Failure("cannot run the command with the selected 1Password entry")
+    raise SystemExit(status if status >= 0 else 128 - status)
+
+
+def forward_command_stderr(source, marker):
+    # read1 forwards partial lines immediately. Retain only a possible marker
+    # prefix across reads; ordinary stderr (including binary data) is streamed.
+    phase = 0
+    tail = b""
+    while chunk := source.read1(65536):
+        if phase == 2:
+            continue
+        pieces = (tail + chunk).split(marker)
+        for piece in pieces[:-1]:
+            if phase == 1:
+                sys.stderr.buffer.write(piece)
+                sys.stderr.buffer.flush()
+            phase = min(2, phase + 1)
+        data = pieces[-1]
+        start = data.rfind(marker[:1])
+        tail = data[start:] if start >= 0 and marker.startswith(data[start:]) else b""
+        if phase == 1:
+            sys.stderr.buffer.write(data[:len(data) - len(tail)])
+            sys.stderr.buffer.flush()
+    if phase == 1 and tail:
+        sys.stderr.buffer.write(tail)
+        sys.stderr.buffer.flush()
+    return phase > 0
+
+
+def run(args, *, paths=None):
+    """Run the CLI with its generated config or a trusted caller-supplied mapping."""
     if args == ["--help"] or args == ["-h"]:
         print(USAGE, end="")
         return
@@ -185,7 +294,17 @@ def run(args):
         print(USAGE, end="", file=sys.stderr)
         raise Failure("invalid arguments", 2)
 
-    paths = load_paths()
+    paths = validate_paths(load_paths() if paths is None else paths)
+    provider = paths.get("provider", "sops")
+    if provider != "sops":
+        if staged:
+            raise Failure("--check --stdin requires the SOPS provider", 2)
+        if provider == "delegate":
+            prefix = paths.get("arguments", [])
+            if not isinstance(prefix, list) or not all(isinstance(v, str) and "\0" not in v for v in prefix):
+                raise Failure("invalid delegate arguments")
+            return execute([paths["executable"], *prefix, *args], os.environ)
+        return run_onepassword(paths, args)
     data = read_ciphertext(paths, staged)
     names, modified = encrypted_store(data)
     if listing:
@@ -206,8 +325,15 @@ def run(args):
         raise Failure("target environment variable already exists", 2)
     child_env = {key: value for key, value in os.environ.items() if key not in variables}
     child_env[variable] = document[name]["value"]
+    execute(args[2:], child_env)
+
+
+def execute(command, environment):
     try:
-        os.execvpe(args[2], args[2:], child_env)
+        if os.name == "nt":
+            # subprocess quotes each argument for CreateProcess on Windows.
+            raise SystemExit(subprocess.call(command, env=environment))
+        os.execvpe(command[0], command, environment)
     except FileNotFoundError:
         raise Failure("command not found", 127) from None
     except OSError:

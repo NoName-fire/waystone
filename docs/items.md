@@ -35,6 +35,8 @@ item 可在 `target_defaults` 声明缺省值，目标配置以同名字段覆�
 
 可选的 `guide` 指向 item 内的一份普通文件，例如 `"guide": "INSTALL.md"`。`apply` 随 item 分发该文件，`doctor` 在对应条目报告活跃安装目录下的指南绝对路径。需要合并宿主机设置时，按该指南操作后重新运行 `doctor`。
 
+执行文件检查可用 `prefer_from_object: ["对象字段", "路径字段"]` 选择嵌套的目标路径。嵌套字段存在时会校验该值。缺省时沿用 `from_target`。例如 `skill:secrets` 会优先检查 `paths.executable`，旧目标继续检查 `sops`。
+
 `checks` 中的 `json-value` 通过 `from_target` 指定目标配置中的 JSON 文件路径，用 `keys` 逐层定位字段。三种期望值来源选填其一。
 
 - `equals_target` 读取 `targets/*.json` 中该 item 的一个配置值。

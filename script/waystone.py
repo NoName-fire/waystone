@@ -445,7 +445,16 @@ def target_check(check, values, item_id, stage_items, installed):
     kind = check["as"]
     if kind not in ("executable", "file", "json-value"):
         raise WaystoneError("invalid target check: " + item_id + "/" + kind)
-    result = {"as": kind, "path": str(target_path(values, check["from_target"], item_id))}
+    fields, key = values, check["from_target"]
+    if "prefer_from_object" in check:
+        selector = check["prefer_from_object"]
+        if not isinstance(selector, list) or len(selector) != 2 or not all(map(single_line, selector)):
+            raise WaystoneError("invalid prefer_from_object path for " + item_id)
+        section, field = selector
+        nested = values.get(section)
+        if isinstance(nested, dict) and field in nested:
+            fields, key = nested, field
+    result = {"as": kind, "path": str(target_path(fields, key, item_id))}
     if kind == "json-value":
         keys = check["keys"]
         if not isinstance(keys, list) or not keys or any(type(key) not in (int, str) for key in keys):
