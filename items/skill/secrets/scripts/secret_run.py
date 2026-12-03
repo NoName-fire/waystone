@@ -21,8 +21,9 @@ ENC_STRING = re.compile(r"ENC\[AES256_GCM,data:[^\]]+,iv:[^\]]+,tag:[^\]]+,type:
 LAST_MODIFIED = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z", re.ASCII)
 USAGE = """Usage: secret-run NAME -- CMD [ARG...]
        secret-run --list
-       secret-run --check [NAME | --stdin]
-       secret-run --file NAME
+       secret-run --check [NAME]
+
+SOPS/age targets also accept secret-run --check --stdin.
 """
 
 
