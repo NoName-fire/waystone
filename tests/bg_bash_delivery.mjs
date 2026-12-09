@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import {spawn} from 'node:child_process';
+import {spawn, spawnSync} from 'node:child_process';
 import {once} from 'node:events';
 import {
   copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync,
@@ -476,6 +476,26 @@ test('a zero-wait receipt returns while Bash startup is blocked and status picks
   assert.equal(notice.stdout, 'started');
   assert.deepEqual(notice.execution_context, {cwd: env.dir, umask: '0022'});
   assert.deepEqual((await env.status(job.job_id)).execution_context, notice.execution_context);
+});
+
+test('the worker of a background job is not a child of the server that started it', async (t) => {
+  const env = await appServer(t, {
+    launcherPrelude: 'attempt=0\nuntil [ -f "$BG_BASH_TEST_GATE" ]; do\n' +
+      '  attempt=$((attempt + 1))\n  [ "$attempt" -lt 200 ] || exit 1\n  sleep 0.02\ndone\n',
+  });
+  let job;
+  try {
+    job = (await env.call('bg_bash', {command: 'printf survived', yield_time_ms: 0})).value;
+    assert.equal(job.status, 'running');
+    const found = spawnSync('/usr/bin/pgrep', ['-f', `worker.mjs ${join(env.jobs, job.job_id)}`], {encoding: 'utf8'});
+    const workers = found.stdout.split('\n').filter(Boolean);
+    assert.equal(workers.length, 1);
+    const parent = spawnSync('/bin/ps', ['-o', 'ppid=', '-p', workers[0]], {encoding: 'utf8'}).stdout.trim();
+    assert.equal(parent, '1');
+  } finally {
+    writeFileSync(env.launcher + '.release', '');
+  }
+  assert.equal((await env.notified(job.job_id)).stdout, 'survived');
 });
 
 test('default wait returns in five seconds while a longer wait still returns inline', async (t) => {

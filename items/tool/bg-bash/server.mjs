@@ -60,7 +60,10 @@ function textResult(value, isError = false) {
 
 function startWorker(directory, request) {
   return new Promise((resolve, reject) => {
-    const worker = spawn(process.execPath, [workerFile, directory], {
+    // Codex Desktop kills every descendant of its App Server when it quits, found by parent PID.
+    // The shell starts the worker and exits, so the worker is nobody's child and outlives the app.
+    const worker = spawn('/bin/sh', ['-c', 'exec 3<&0; "$@" <&3 3<&- >/dev/null 2>&1 &', 'bg-bash',
+      process.execPath, workerFile, directory], {
       detached: true, stdio: ['pipe', 'ignore', 'ignore'],
     });
     worker.once('error', reject);
