@@ -20,6 +20,8 @@ const threadId = '10000000-0000-4000-8000-000000000001';
 const jobId = '20000000-0000-4000-8000-000000000002';
 const otherThread = '30000000-0000-4000-8000-000000000003';
 const output = 'saved output withheld from the desktop queue';
+// An error the fake App Server answers with.
+class Refusal extends Error {}
 
 async function environment(t, respond, {umask = '0022', bashEnv = '', launcherPrelude = ''} = {}) {
   mkdirSync(temp, {recursive: true});
@@ -29,7 +31,7 @@ async function environment(t, respond, {umask = '0022', bashEnv = '', launcherPr
   const jobs = join(state, 'jobs');
   mkdirSync(state, {mode: 0o700});
   mkdirSync(join(dir, 'config'));
-  for (const name of ['delivery', 'output', 'rpc', 'server', 'state', 'worker']) {
+  for (const name of ['adoption', 'delivery', 'output', 'rpc', 'server', 'state', 'worker']) {
     copyFileSync(join(source, name + '.mjs'), join(dir, name + '.mjs'));
   }
   symlinkSync(runtime, join(state, 'runtime'));
@@ -48,7 +50,14 @@ async function environment(t, respond, {umask = '0022', bashEnv = '', launcherPr
   gateway.on('connection', (ws) => ws.on('message', (data) => {
     const request = JSON.parse(data);
     if (request.id === undefined) return;
-    const result = request.method === 'initialize' ? {} : respond(request);
+    let result;
+    try {
+      result = request.method === 'initialize' ? {} : respond(request);
+    } catch (error) {
+      if (!(error instanceof Refusal)) throw error;
+      ws.send(JSON.stringify({jsonrpc: '2.0', id: request.id, error: {code: -32600, message: error.message}}));
+      return;
+    }
     if (result === null) ws.terminate();
     else ws.send(JSON.stringify({jsonrpc: '2.0', id: request.id, result}));
   }));
@@ -98,7 +107,7 @@ test('advertises completion notifications before the client lists individual too
   assert.match(instructions, /yield_time_ms: 0/);
 });
 
-async function fixture(t, respond, deliveryMode = 'app-server') {
+async function fixture(t, respond, deliveryMode = 'app-server', host) {
   const env = await environment(t, (request) => respond(request, job));
   const job = join(env.jobs, jobId);
   mkdirSync(job, {recursive: true});
@@ -106,15 +115,22 @@ async function fixture(t, respond, deliveryMode = 'app-server') {
   writeFileSync(join(job, 'owner.json'), JSON.stringify({threadId}));
   const child = spawn(process.execPath, [join(env.dir, 'worker.mjs'), job], {
     stdio: ['pipe', 'ignore', 'inherit'],
+    env: {...process.env, WAYSTONE_BG_BASH_SOCKET: env.socket, WAYSTONE_BG_BASH_ADOPTION_UNIT_MS: '20'},
   });
   child.stdin.end(JSON.stringify({
     launcher: env.launcher, sandboxState: {}, command: `printf '%s' '${output}'`,
-    threadId, socket: env.socket, deliveryMode,
+    threadId, socket: env.socket, deliveryMode, host,
   }));
   assert.equal((await once(child, 'close'))[0], 0);
   assert.equal(env.launches(), 'x', 'the command must run once');
   assert.equal(read(job, 'result.json').stdout, output);
-  return {delivery: read(job, 'delivery.json'), status: (owner) => env.status(jobId, {}, owner)};
+  let adoption = null;
+  try {
+    adoption = read(job, 'adoption.json');
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+  }
+  return {delivery: read(job, 'delivery.json'), adoption, status: (owner) => env.status(jobId, {}, owner)};
 }
 
 function read(directory, file) {
@@ -168,6 +184,76 @@ test('Desktop delivery queues the ID and status without sending stdout or resumi
   assert.deepEqual(methods, ['thread/read', 'thread/queue/add']);
   assert.deepEqual(delivery, {status: 'queued', queue_id: 'queued-job', attempt: 1});
   assert.equal((await status(threadId)).stdout, output);
+});
+
+// A process that has exited, and this test process, stand in for the Codex process hosting the thread.
+async function exitedHost() {
+  const gone = spawn(process.execPath, ['-e', '']);
+  await once(gone, 'close');
+  return {pid: gone.pid, since: ''};
+}
+const liveHost = {pid: process.pid, since: ''};
+
+// A fake App Server with one thread queue. `resume` decides what loading the thread does.
+function queueServer(resume) {
+  const methods = [];
+  let queue = [];
+  function respond(request) {
+    methods.push(request.method);
+    if (request.method === 'thread/read') return {thread: {id: threadId, ephemeral: false, path: '/local/rollout'}};
+    if (request.method === 'thread/queue/add') {
+      queue.push({id: 'queued-job', clientUserMessageId: request.params.clientUserMessageId});
+      return {queuedSubmission: {id: 'queued-job'}};
+    }
+    if (request.method === 'thread/queue/list') return {data: queue, nextCursor: null};
+    assert.equal(request.method, 'thread/resume');
+    assert.equal(request.params.threadId, threadId);
+    return resume(() => { queue = []; });
+  }
+  return {methods, respond, take: () => { queue = []; }, lists: () => methods.filter((name) => name === 'thread/queue/list').length};
+}
+
+test('a queued event is run by the managed App Server once the thread host has exited', async (t) => {
+  const server = queueServer((run) => { run(); return {thread: {id: threadId}}; });
+  const {delivery, adoption} = await fixture(t, server.respond, 'desktop-queue', await exitedHost());
+  assert.equal(delivery.status, 'queued');
+  assert.equal(adoption.status, 'resumed');
+  assert.equal(adoption.queue, 'started');
+  assert.equal(server.methods.filter((name) => name === 'thread/resume').length, 1);
+});
+
+test('a live thread host takes its own queued event', async (t) => {
+  const server = queueServer(() => assert.fail('a hosted thread must not be loaded elsewhere'));
+  const taking = setInterval(() => { if (server.lists() >= 2) server.take(); }, 5);
+  t.after(() => clearInterval(taking));
+  const {delivery, adoption} = await fixture(t, server.respond, 'desktop-queue', liveHost);
+  assert.equal(delivery.status, 'queued');
+  assert.equal(adoption, null);
+});
+
+test('a thread that another process hosts by then is left to that process', async (t) => {
+  const server = queueServer(() => { throw new Refusal(`thread ${threadId} already has an active writer`); });
+  const {adoption} = await fixture(t, server.respond, 'desktop-queue', await exitedHost());
+  assert.equal(adoption.status, 'left');
+  assert.equal(server.methods.filter((name) => name === 'thread/resume').length, 1);
+});
+
+test('a thread the managed App Server unloaded is loaded again for the result', async (t) => {
+  let loaded = false;
+  let sends = 0;
+  const {delivery, adoption} = await fixture(t, (request) => {
+    if (request.method === 'thread/loaded/list') return {data: loaded ? [threadId] : []};
+    if (request.method === 'thread/resume') {
+      loaded = true;
+      return {thread: {id: threadId}};
+    }
+    assert.equal(request.method, 'turn/start');
+    sends += 1;
+    return {turn: {id: 'callback-turn'}};
+  });
+  assert.equal(sends, 1);
+  assert.equal(delivery.status, 'accepted');
+  assert.equal(adoption.status, 'reloaded');
 });
 
 async function appServer(t, options) {

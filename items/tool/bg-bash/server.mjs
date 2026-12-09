@@ -5,6 +5,7 @@ import {isAbsolute, join} from 'node:path';
 import {createInterface} from 'node:readline';
 import {setTimeout as sleep} from 'node:timers/promises';
 import {fileURLToPath} from 'node:url';
+import {startTime} from './adoption.mjs';
 import {connect} from './rpc.mjs';
 import {selectDelivery} from './delivery.mjs';
 import {pageLimit, readOutput} from './output.mjs';
@@ -17,6 +18,8 @@ const capability = 'codex/sandbox-state';
 const idPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const jobs = join(state, 'jobs');
 const workerFile = fileURLToPath(new URL('./worker.mjs', import.meta.url));
+// The Codex process that started this server hosts the calling thread.
+const host = {pid: process.ppid, since: startTime(process.ppid)};
 const tools = [
   {
     name: 'bg_bash',
@@ -98,7 +101,9 @@ async function backgroundBash(threadId, args, meta) {
   const started = performance.now();
   const deadline = started + yieldMs;
   try {
-    await startWorker(directory, {launcher, sandboxState, command, commandUmask, threadId, socket: socketPath, deliveryMode});
+    await startWorker(directory, {
+      launcher, sandboxState, command, commandUmask, threadId, socket: socketPath, deliveryMode, host,
+    });
   } catch (error) {
     saveJson(join(directory, 'route.json'), 'inline');
     throw error;

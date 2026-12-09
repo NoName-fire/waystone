@@ -4,6 +4,7 @@ import {appendFile, readFile, stat} from 'node:fs/promises';
 import {join} from 'node:path';
 import {pipeline} from 'node:stream/promises';
 import {setTimeout as sleep} from 'node:timers/promises';
+import {adopt} from './adoption.mjs';
 import {deliverResult} from './delivery.mjs';
 import {streams} from './output.mjs';
 import {readJson, saveJson} from './state.mjs';
@@ -96,7 +97,13 @@ async function run() {
   const notification = result.stdout === undefined
     ? {...result, message: 'Use status with this job_id to read the saved command output.'}
     : result;
-  await deliverResult(request, notification, (receipt) => saveJson(delivery, receipt));
+  const deliver = async () => {
+    await deliverResult(request, notification, (receipt) => saveJson(delivery, receipt));
+    return readJson(delivery);
+  };
+  await deliver();
+  // The thread's host may have exited or unloaded the thread while the command ran.
+  await adopt(request, result, directory, deliver);
 }
 
 try {
